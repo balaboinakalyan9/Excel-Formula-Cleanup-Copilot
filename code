@@ -1,0 +1,165 @@
+#__init__.py
+  # Excel Formula & Cleanup Copilot package
+__version__ = "1.0.0"
+#config.py
+ import os
+from pathlib import Path
+from pydantic_settings import BaseSettings
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+class Settings(BaseSettings):
+    PROJECT_NAME: str = "Excel Formula & Cleanup Copilot"
+    API_V1_STR: str = "/api"
+    SECRET_KEY: str = os.getenv("SECRET_KEY", "copilot-super-secret-jwt-key-change-in-production-2026")
+    ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
+    
+    # Storage paths
+    STORAGE_DIR: Path = BASE_DIR / "storage"
+    UPLOAD_RAW_DIR: Path = STORAGE_DIR / "uploads" / "raw"
+    UPLOAD_WORKING_DIR: Path = STORAGE_DIR / "uploads" / "working"
+    UPLOAD_CLEANED_DIR: Path = STORAGE_DIR / "uploads" / "cleaned"
+    UPLOAD_SNAPSHOTS_DIR: Path = STORAGE_DIR / "uploads" / "snapshots"
+    
+    # Database
+    DATABASE_URL: str = os.getenv("DATABASE_URL", f"sqlite:///{STORAGE_DIR / 'copilot.db'}")
+    
+    # AI Settings
+    AI_PROVIDER: str = os.getenv("AI_PROVIDER", "local")  # 'local', 'gemini', 'openai', 'groq'
+    AI_API_KEY: str = os.getenv("AI_API_KEY", "")
+    AI_MODEL: str = os.getenv("AI_MODEL", "")
+    
+    # Upload limits
+    MAX_UPLOAD_SIZE_BYTES: int = 50 * 1024 * 1024  # 50 MB
+    ALLOWED_EXTENSIONS: set = {".xlsx", ".xls", ".csv"}
+
+    class Config:
+        env_file = ".env"
+        extra = "ignore"
+
+settings = Settings()
+
+# Ensure directories exist
+for directory in [
+    settings.STORAGE_DIR,
+    settings.UPLOAD_RAW_DIR,
+    settings.UPLOAD_WORKING_DIR,
+    settings.UPLOAD_CLEANED_DIR,
+    settings.UPLOAD_SNAPSHOTS_DIR,
+]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+#database.py
+from sqlalchemy import create_engine
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker
+from app.config import settings
+
+# SQLite requires check_same_thread=False for multithreading in FastAPI
+connect_args = {"check_same_thread": False} if settings.DATABASE_URL.startswith("sqlite") else {}
+
+engine = create_engine(
+    settings.DATABASE_URL,
+    connect_args=connect_args,
+    echo=False
+)
+
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+#main.py
+import os
+from pathlib import Path
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from fastapi.responses import HTMLResponse
+
+from app.config import settings
+from app.database import engine, Base
+from app.models import User, Project, FileRecord, Operation
+from app.api import (
+    auth_router,
+    projects_router,
+    files_router,
+    analysis_router,
+    cleanup_router,
+    formulas_router,
+    ai_router,
+    export_router
+)
+
+# Initialize Database tables
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(
+    title=settings.PROJECT_NAME,
+    description="Upload. Ask. Clean. Analyze. Export. - AI-Powered Spreadsheet Copilot",
+    version="1.0.0"
+)
+
+# Enable CORS for local development and integrations
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Static and Templates directories
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+# Register API Routers under /api
+api_prefix = settings.API_V1_STR
+app.include_router(auth_router, prefix=api_prefix)
+app.include_router(projects_router, prefix=api_prefix)
+app.include_router(files_router, prefix=api_prefix)
+app.include_router(analysis_router, prefix=api_prefix)
+app.include_router(cleanup_router, prefix=api_prefix)
+app.include_router(formulas_router, prefix=api_prefix)
+app.include_router(ai_router, prefix=api_prefix)
+app.include_router(export_router, prefix=api_prefix)
+
+@app.get("/", response_class=HTMLResponse)
+async def serve_index(request: Request):
+    """Serve main SPA Single Page Application shell."""
+    return templates.TemplateResponse(
+        request=request,
+        name="index.html",
+        context={
+            "project_name": settings.PROJECT_NAME,
+            "ai_provider": settings.AI_PROVIDER
+        }
+    )
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    from fastapi.responses import Response
+    return Response(content=b"", media_type="image/x-icon")
+
+@app.get("/health")
+def health_check():
+    """Health check endpoint."""
+    return {
+        "status": "healthy",
+        "app": settings.PROJECT_NAME,
+        "ai_provider": settings.AI_PROVIDER
+    }
+
+
